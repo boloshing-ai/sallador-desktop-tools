@@ -60,7 +60,7 @@ enum { H_NONE = -1, H_MORE = 0, H_REFRESH, H_COUNT };
 enum { ST_NONE = 0, ST_OK, ST_NOCREDS, ST_AUTH, ST_NET, ST_HTTP, ST_PARSE, ST_RATE };
 
 struct Limit { char key[40]; double util; LONGLONG reset; /* UTC FILETIME, 0 = none */ int order; };
-struct Usage { int status; DWORD http; int n; Limit lim[MAX_LIM]; WCHAR plan[24]; UINT32 tokHash; };
+struct Usage { int status; DWORD http; int n; Limit lim[MAX_LIM]; WCHAR plan[24]; UINT32 tokHash; DWORD retryAfter; };
 struct Warned { char key[40]; LONGLONG reset; int level; };
 
 // ───────────────────────────── globals ───────────────────────────────
@@ -83,6 +83,9 @@ static int  g_everyMin = 5;
 static Usage     g_data;                // last good data
 static BOOL      g_haveData;
 static SYSTEMTIME g_dataTime;           // local time of last good fetch
+static ULONGLONG g_dataTick;             // GetTickCount64() of last good fetch
+static int       g_rateStreak;           // 429 answers in a row -> growing pause
+static volatile DWORD g_lastRetryAfter;  // Retry-After of the last HTTPS answer (s), worker thread
 static int       g_status = ST_NONE;    // result of the latest attempt
 static DWORD     g_httpCode;
 static volatile LONG g_fetching;
@@ -302,6 +305,8 @@ static DWORD Https(const WCHAR* host, const WCHAR* verb, const WCHAR* path, cons
     if (r && WinHttpSendRequest(r, headers, (DWORD)-1L, (LPVOID)body, bl, bl, 0) && WinHttpReceiveResponse(r, NULL)) {
         DWORD sz = sizeof(code);
         WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &code, &sz, NULL);
+        DWORD ra = 0; sz = sizeof(ra);
+        g_lastRetryAfter = WinHttpQueryHeaders(r, WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, NULL, &ra, &sz, NULL) ? ra : 0;
         const int CAP = 256 * 1024;
         char* buf = (char*)Alloc(CAP + 1); int len = 0;
         if (buf) {
@@ -406,7 +411,7 @@ static DWORD UsageRequest(const char* tok, Usage* u) {
     if (code == 0) u->status = ST_NET;
     else if (code == 200) { u->n = 0; u->status = (body && ParseUsage(body, (int)strlen(body), u)) ? ST_OK : ST_PARSE; }
     else if (code == 401 || code == 403) u->status = ST_AUTH;
-    else if (code == 429) u->status = ST_RATE;
+    else if (code == 429) { u->status = ST_RATE; u->retryAfter = g_lastRetryAfter; }
     else u->status = ST_HTTP;
     Free(body);
     return code;
@@ -609,7 +614,8 @@ static void PaintTo(Graphics& g) {
     FFillRect(g, D(12), fy, D(W - 24), 1.0f, T.divider);
     Color fc = T.text3;
     if (g_fetching) wcscpy_s(buf, TR(L"Обновление…", L"Updating…"));
-    else if (g_haveData && g_status != ST_OK && g_status != ST_NONE) {
+    else if (g_haveData && g_status != ST_OK && g_status != ST_NONE &&
+             (g_status == ST_AUTH || g_status == ST_NOCREDS || GetTickCount64() - g_dataTick > 15 * 60000ULL)) {   // fresh data: no alarm
         swprintf_s(buf, TR(L"%s · данные от %02u:%02u", L"%s · data from %02u:%02u"), StatusShort(g_status), g_dataTime.wHour, g_dataTime.wMinute);
         fc = T.caution;
     } else if (g_haveData) swprintf_s(buf, TR(L"Обновлено в %02u:%02u%s", L"Updated at %02u:%02u%s"), g_dataTime.wHour, g_dataTime.wMinute, g_demo ? TR(L" · демо", L" · demo") : L"");
@@ -716,14 +722,24 @@ static void OnData(Usage* u) {
     g_status = u->status; g_httpCode = u->http;
     ULONGLONG now = GetTickCount64();
     if (u->status == ST_OK) {
-        g_data = *u; g_haveData = TRUE; GetLocalTime(&g_dataTime);
+        g_data = *u; g_haveData = TRUE; GetLocalTime(&g_dataTime); g_dataTick = now; g_rateStreak = 0;
         g_badTok = 0;
         g_nextFetch = now + (ULONGLONG)g_everyMin * 60000;
         CheckWarnings();
     } else {
         if (u->status == ST_AUTH && u->tokHash) g_badTok = u->tokHash;
         if (u->plan[0]) wcscpy_s(g_data.plan, u->plan);
-        g_nextFetch = now + (u->status == ST_RATE ? 10 * 60000 : u->status == ST_HTTP || u->status == ST_PARSE || u->status == ST_AUTH ? 5 * 60000 : 60000);
+        ULONGLONG wait = u->status == ST_HTTP || u->status == ST_PARSE || u->status == ST_AUTH ? 5 * 60000ULL : 60000ULL;
+        if (u->status == ST_RATE) {
+            // the server limits how often usage can be read: wait as long as it asks, and back off
+            // further on repeated refusals (5, 10, 20, 30 min); back to normal after the next success
+            if (g_rateStreak < 8) g_rateStreak++;
+            wait = 5 * 60000ULL << (g_rateStreak - 1);
+            if (wait > 30 * 60000ULL) wait = 30 * 60000ULL;
+            if (u->retryAfter && u->retryAfter * 1000ULL > wait) wait = u->retryAfter * 1000ULL;
+            if (wait > 60 * 60000ULL) wait = 60 * 60000ULL;
+        }
+        g_nextFetch = now + wait;
     }
     Free(u);
     TrayTip();
@@ -740,7 +756,7 @@ static void SetVisible(BOOL v) {
 }
 static void ShowMenu(POINT pt) {
     HMENU m = CreatePopupMenu(), every = CreatePopupMenu();
-    static const int mins[4] = { 1, 2, 5, 10 };
+    static const int mins[4] = { 2, 5, 10, 15 };
     for (int i = 0; i < 4; i++) {
         WCHAR s[32]; swprintf_s(s, TR(L"Каждые %d мин", L"Every %d min"), mins[i]);
         AppendMenuW(every, MF_STRING | (g_everyMin == mins[i] ? MF_CHECKED : 0), ID_EVERY_1 + i, s);
@@ -909,7 +925,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         else if (id == ID_WARN)      { g_warn = !g_warn; RegSetDw(L"Warn", g_warn); }
         else if (id == ID_REFRESH)   { g_badTok = 0; Fetch(); }
         else if (id >= ID_EVERY_1 && id <= ID_EVERY_10) {
-            static const int mins[4] = { 1, 2, 5, 10 };
+            static const int mins[4] = { 2, 5, 10, 15 };
             g_everyMin = mins[id - ID_EVERY_1]; RegSetDw(L"EveryMin", g_everyMin);
             if (g_status == ST_OK) g_nextFetch = GetTickCount64() + (ULONGLONG)g_everyMin * 60000;
         }
@@ -989,7 +1005,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int) {
     g_showLeft = RegGetDw(L"ShowLeft", 1) != 0;
     g_warn     = RegGetDw(L"Warn", 1) != 0;
     g_everyMin = (int)RegGetDw(L"EveryMin", 5);
-    if (g_everyMin != 1 && g_everyMin != 2 && g_everyMin != 5 && g_everyMin != 10) g_everyMin = 5;
+    if (g_everyMin == 1) g_everyMin = 2;                        // 1 min ran into the server's rate limit
+    if (g_everyMin != 2 && g_everyMin != 5 && g_everyMin != 10 && g_everyMin != 15) g_everyMin = 5;
     if (!g_demo && IsAutostart()) SetAutostart(TRUE);   // refresh path in case the exe was moved
 
     g_iconBig = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);

@@ -27,7 +27,7 @@ Get the installers from **[Releases](../../releases)**:
 
 - `Cogitator_Setup_2.4.1.exe`
 - `Noctis_Setup_1.2.1.exe`
-- `Mensura_Setup_1.3.0.exe`
+- `Mensura_Setup_1.3.1.exe`
 - `Velox_Setup_1.3.1.exe`
 - `Sensus_Setup_1.2.1.exe`
 
@@ -72,7 +72,7 @@ Tested on Windows 11.
 
 - `Cogitator_Setup_2.4.1.exe`
 - `Noctis_Setup_1.2.1.exe`
-- `Mensura_Setup_1.3.0.exe`
+- `Mensura_Setup_1.3.1.exe`
 - `Velox_Setup_1.3.1.exe`
 - `Sensus_Setup_1.2.1.exe`
 

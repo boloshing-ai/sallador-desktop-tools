@@ -4,7 +4,7 @@
 
 A desktop widget that keeps your remaining **Claude** plan usage always in sight: the current 5-hour session and the weekly limits, with time until each one resets. The same numbers as the `/usage` screen in Claude Code, without opening it.
 
-Version 1.3.0 · Developer: **Sallador**
+Version 1.3.1 · Developer: **Sallador**
 
 <img src="../docs/mensura.png" width="320">
 
@@ -14,7 +14,7 @@ Version 1.3.0 · Developer: **Sallador**
 - **Remaining or used.** Show what is left (default) or what has been used. The bar turns yellow at 25 % left and red at 10 % left.
 - **Warnings.** A Windows notification when a limit reaches 80 % and 95 % used, once per reset window.
 - **Plan badge.** Shows your plan (Pro, Max 5x, Max 20x).
-- **Auto refresh.** Every 1, 2, 5 or 10 minutes, plus a refresh button. The widget also refreshes right after a limit resets and after the PC wakes from sleep.
+- **Auto refresh.** Every 2, 5, 10 or 15 minutes, plus a refresh button. The widget also refreshes right after a limit resets and after the PC wakes from sleep.
 - **Tray icon.** The tooltip shows the remaining limits. Left-click shows or hides the widget.
 - **Windows 11 design.** Acrylic background, rounded corners, Segoe UI Variable, light/dark theme and accent colour. Drag it anywhere; it stays on the desktop after *Show desktop* (Win + D). Optional "always on top".
 - **Light on resources.** About 3 MB of RAM. Native C++ / Win32, no .NET or browser engine.
@@ -27,16 +27,17 @@ Anthropic has no official public API for subscription usage limits. Mensura does
 - You need to be signed in to Claude Code with a Claude subscription (Pro / Max). API key usage is not shown.
 - The sign-in token lives a few hours. When it expires, Mensura renews it the same way Claude Code does and saves it back to the same file, so the `claude` CLI stays signed in too. A backup copy is kept as `.credentials.json.mensura-backup`.
 - Signed in only in the Claude desktop app? It keeps its sign-in encrypted, so other programs can't use it. Install Claude Code (`irm https://claude.ai/install.ps1 | iex`) and sign in once with `claude`.
+- The server limits how often usage can be read. If it asks to wait, Mensura waits as long as asked and backs off further on repeated refusals, then returns to the chosen interval. The last data stays on screen.
 - The endpoint is unofficial. If Anthropic changes it, the widget may stop working until it is updated.
 
 ## Install
 
-Run `Mensura_Setup_1.3.0.exe` from [Releases](../../../releases). No admin rights needed. It installs to `%LOCALAPPDATA%\Programs\Mensura`. Uninstall from *Settings → Apps*.
+Run `Mensura_Setup_1.3.1.exe` from [Releases](../../../releases). No admin rights needed. It installs to `%LOCALAPPDATA%\Programs\Mensura`. Uninstall from *Settings → Apps*.
 
 Silent install:
 
 ```
-Mensura_Setup_1.3.0.exe /S [/D=<folder>] [/nodesktop] [/noautostart] [/nolaunch]
+Mensura_Setup_1.3.1.exe /S [/D=<folder>] [/nodesktop] [/noautostart] [/nolaunch]
 uninstall.exe /uninstall /S
 ```
 
@@ -46,7 +47,7 @@ Right-click the widget or click **…** for the menu. Drag the widget with the m
 
 ## Build
 
-Visual Studio 2022 (C++ workload) → run `build.bat`. It produces `bin\Mensura.exe` and `dist\Mensura_Setup_1.3.0.exe`.
+Visual Studio 2022 (C++ workload) → run `build.bat`. It produces `bin\Mensura.exe` and `dist\Mensura_Setup_1.3.1.exe`.
 
 Settings are stored in `HKCU\Software\Sallador\Mensura`.
 
@@ -62,7 +63,7 @@ Mensura is an independent project. It is not affiliated with or endorsed by Anth
 
 Виджет для рабочего стола, на котором всегда виден остаток лимитов подписки **Claude**: текущая 5-часовая сессия и недельные лимиты, а также время до их сброса. Те же цифры, что на экране `/usage` в Claude Code, но без необходимости его открывать.
 
-Версия 1.3.0 · Разработчик: **Sallador**
+Версия 1.3.1 · Разработчик: **Sallador**
 
 ## Возможности
 
@@ -70,7 +71,7 @@ Mensura is an independent project. It is not affiliated with or endorsed by Anth
 - **Остаток или израсходованное.** Можно показывать остаток (по умолчанию) или израсходованную часть. Индикатор становится жёлтым, когда остаётся 25 %, и красным, когда остаётся 10 %.
 - **Предупреждения.** Уведомление Windows, когда лимит израсходован на 80 % и на 95 %, — один раз за период до сброса.
 - **Тариф.** Значок с названием тарифа (Pro, Max 5x, Max 20x).
-- **Автообновление.** Каждые 1, 2, 5 или 10 минут, а также кнопкой. Кроме того, виджет обновляется сразу после сброса лимита и после выхода компьютера из сна.
+- **Автообновление.** Каждые 2, 5, 10 или 15 минут, а также кнопкой. Кроме того, виджет обновляется сразу после сброса лимита и после выхода компьютера из сна.
 - **Значок в трее.** В подсказке виден остаток лимитов. Левый клик показывает или скрывает виджет.
 - **Дизайн Windows 11.** Подложка Acrylic, скруглённые углы, Segoe UI Variable, светлая/тёмная тема и акцентный цвет. Виджет можно перетащить куда угодно; он остаётся на рабочем столе после «Свернуть все окна» (Win + D). Можно закрепить поверх всех окон.
 - **Экономный.** Около 3 МБ памяти. Нативный C++ / Win32, без .NET и браузерного движка.
@@ -83,16 +84,17 @@ Mensura is an independent project. It is not affiliated with or endorsed by Anth
 - Нужно войти в Claude Code с подпиской Claude (Pro / Max). Расход по API-ключу не отображается.
 - Токен входа действует несколько часов. Когда срок истекает, Mensura продлевает его так же, как это делает Claude Code, и сохраняет обратно в тот же файл, поэтому консольный `claude` тоже остаётся в системе. Резервная копия хранится в `.credentials.json.mensura-backup`.
 - Вошли только в приложение Claude? Оно хранит вход в зашифрованном виде, и другие программы его использовать не могут. Установите Claude Code (`irm https://claude.ai/install.ps1 | iex`) и один раз войдите командой `claude`.
+- Сервер ограничивает, как часто можно запрашивать лимиты. Если он просит подождать, Mensura ждёт столько, сколько он просит, при повторных отказах увеличивает паузу, а затем возвращается к выбранной частоте. Последние данные остаются на экране.
 - Используется неофициальный адрес. Если Anthropic его изменит, виджет может перестать работать до обновления.
 
 ## Установка
 
-Запустите `Mensura_Setup_1.3.0.exe` из [Releases](../../../releases). Права администратора не нужны. Программа ставится в `%LOCALAPPDATA%\Programs\Mensura`. Удаление — «Параметры → Приложения».
+Запустите `Mensura_Setup_1.3.1.exe` из [Releases](../../../releases). Права администратора не нужны. Программа ставится в `%LOCALAPPDATA%\Programs\Mensura`. Удаление — «Параметры → Приложения».
 
 Тихая установка:
 
 ```
-Mensura_Setup_1.3.0.exe /S [/D=<папка>] [/nodesktop] [/noautostart] [/nolaunch]
+Mensura_Setup_1.3.1.exe /S [/D=<папка>] [/nodesktop] [/noautostart] [/nolaunch]
 uninstall.exe /uninstall /S
 ```
 
@@ -102,7 +104,7 @@ uninstall.exe /uninstall /S
 
 ## Сборка
 
-Visual Studio 2022 (компонент C++) → запустите `build.bat`. Получите `bin\Mensura.exe` и `dist\Mensura_Setup_1.3.0.exe`.
+Visual Studio 2022 (компонент C++) → запустите `build.bat`. Получите `bin\Mensura.exe` и `dist\Mensura_Setup_1.3.1.exe`.
 
 Настройки хранятся в `HKCU\Software\Sallador\Mensura`.
 
