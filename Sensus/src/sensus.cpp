@@ -1,4 +1,4 @@
-﻿// Sensus 1.2 — desktop widget: hardware sensors (clocks, loads, memory, temperatures, fans, power).
+﻿// Sensus 1.3 — desktop widget: hardware sensors (clocks, loads, memory, temperatures, fans, power).
 // Windows 11 (Fluent) edition. Developer: Sallador.  Pure Win32 + GDI+, static CRT.
 //
 // Sources (no driver, no admin rights):
@@ -20,6 +20,7 @@
 #include <windowsx.h>
 #include <winternl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <psapi.h>
 #include <winioctl.h>
 #include <winsock2.h>
@@ -38,6 +39,8 @@
 #include "fluent.h"
 #include "lang.h"
 #include "appearance.h"
+#include "tasks.h"
+#include <ntddscsi.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -70,7 +73,7 @@
 #define PAD_B    10
 
 enum { ID_TOPMOST = 110, ID_AUTOSTART = 111, ID_SHOWHIDE = 112, ID_EXIT = 113 /*used by installer*/,
-       ID_ACRYLIC = 115, ID_SETTINGS = 120, ID_EVERY_1 = 130, ID_EVERY_2, ID_EVERY_5, ID_COLS_AUTO = 135, ID_COLS_1, ID_COLS_2 };
+       ID_ACRYLIC = 115, ID_SETTINGS = 120, ID_ELEVATE = 121, ID_EVERY_1 = 130, ID_EVERY_2, ID_EVERY_5, ID_COLS_AUTO = 135, ID_COLS_1, ID_COLS_2 };
 enum { H_NONE = -1, H_MORE = 0, H_COUNT };
 
 // groups, in display order
@@ -81,7 +84,7 @@ enum { K_PCT, K_MHZ, K_MB, K_GB, K_TEMP, K_RPM, K_W, K_V, K_A, K_SPEED, K_COUNTV
 struct Sensor {
     char id[48]; WCHAR label[72]; int group, kind;
     double val; WCHAR text[32];
-    BOOL avail, shown, loaded, defOn, asleep, saved;   // asleep: an AIDA64 drive that stopped reporting (drive in standby)
+    BOOL avail, shown, loaded, defOn, asleep, saved;   // asleep: an AIDA64 drive that is no longer published
     int order;
 };
 
@@ -138,11 +141,63 @@ static void RegSetDwK(const WCHAR* key, const WCHAR* name, DWORD v) {
     }
 }
 static void RegSetDw(const WCHAR* name, DWORD v) { RegSetDwK(REG_KEY, name, v); }
-static BOOL IsAutostart() {
+// ───────────────────────────── rights & autostart ────────────────────
+// SATA drive temperatures need SMART, i.e. administrator rights. The installer (Program Files)
+// registers two Task Scheduler tasks that start Sensus elevated without a UAC prompt (see tasks.h).
+// Without them Sensus runs as a normal user and simply has no SATA temperatures.
+static BOOL g_elevated;
+static BOOL IsElevated() {
+    HANDLE t; TOKEN_ELEVATION e = {}; DWORD n = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return FALSE;
+    GetTokenInformation(t, TokenElevation, &e, sizeof(e), &n);
+    CloseHandle(t);
+    return e.TokenIsElevated != 0;
+}
+// Start an elevated copy (via the task, else UAC if allowed). Returns TRUE if one was started.
+static BOOL LaunchElevated(BOOL allowUac, const WCHAR* extra) {
+    WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (g_mutexLang) { ReleaseMutex(g_mutexLang); CloseHandle(g_mutexLang); g_mutexLang = NULL; }
+    if (TaskRunFor(TASK_RUN, self)) return TRUE;
+    if (allowUac) {
+        WCHAR args[64]; swprintf_s(args, L"/noelevate %s", extra ? extra : L"");
+        SHELLEXECUTEINFOW se = { sizeof(se) };
+        se.lpVerb = L"runas"; se.lpFile = self; se.lpParameters = args; se.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&se)) return TRUE;
+    }
+    g_mutexLang = CreateMutexW(NULL, TRUE, L"Local\\Sensus_Sallador_SingleInstance");
+    return FALSE;
+}
+// Elevated tasks are only created for a copy in Program Files (a user-writable exe must never run elevated).
+static BOOL InProgramFiles() {
+    WCHAR self[MAX_PATH], pf[MAX_PATH] = L""; GetModuleFileNameW(NULL, self, MAX_PATH);
+    PWSTR p = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, NULL, &p))) { wcscpy_s(pf, p); CoTaskMemFree(p); }
+    size_t n = wcslen(pf);
+    return n && !_wcsnicmp(self, pf, n) && self[n] == L'\\';
+}
+static BOOL RunKeyOn() {
     WCHAR buf[MAX_PATH * 2]; DWORD sz = sizeof(buf);
     return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, buf, &sz) == ERROR_SUCCESS;
 }
+static void RunKeySet(BOOL on);
+static BOOL IsAutostart() {
+    int t = TaskEnabled(TASK_AUTO);
+    return t >= 0 ? t == 1 : RunKeyOn();
+}
+static BOOL AutostartChangeable() { return TaskEnabled(TASK_AUTO) < 0 || g_elevated; }
 static void SetAutostart(BOOL on) {
+    int t = TaskEnabled(TASK_AUTO);
+    if (t >= 0) { if (g_elevated) TaskSetEnabled(TASK_AUTO, on); RunKeySet(FALSE); return; }
+    if (g_elevated && InProgramFiles()) {
+        WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+        TaskRegister(TASK_AUTO, self, L"/autostart", TRUE, on);
+        TaskRegister(TASK_RUN, self, L"", FALSE, TRUE);
+        RunKeySet(FALSE);
+        return;
+    }
+    RunKeySet(on);
+}
+static void RunKeySet(BOOL on) {
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
     if (on) {
@@ -367,6 +422,41 @@ static void SampleGpu() {
 }
 
 // ───────────────────────────── disks / volumes ───────────────────────
+// SMART temperature of a SATA / ATA drive (attribute 194, else 190). Needs administrator rights.
+// Read at most every 20 s per drive; a drive in standby is reported as asleep and not woken up.
+static double SmartTemp(int idx, HANDLE h0, BOOL* asleep) {
+    static ULONGLONG last[MAX_DISK]; static double lastVal[MAX_DISK];
+    *asleep = FALSE;
+    if (idx < 0 || idx >= MAX_DISK) return -1;
+    BOOL on = TRUE;
+    if (GetDevicePowerState(h0, &on) && !on) { *asleep = TRUE; return -1; }
+    ULONGLONG now = GetTickCount64();
+    if (last[idx] && now - last[idx] < 20000) return lastVal[idx];
+    WCHAR path[32]; swprintf_s(path, L"\\\\.\\PhysicalDrive%d", idx);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    struct { ATA_PASS_THROUGH_EX apt; DWORD pad; BYTE data[512]; } ab = {};
+    ab.apt.Length = sizeof(ATA_PASS_THROUGH_EX);
+    ab.apt.AtaFlags = ATA_FLAGS_DATA_IN;
+    ab.apt.DataTransferLength = 512;
+    ab.apt.TimeOutValue = 3;
+    ab.apt.DataBufferOffset = offsetof(decltype(ab), data);
+    BYTE tf[7] = { 0xD0, 1, 1, 0x4F, 0xC2, 0xA0, 0xB0 };     // SMART READ DATA
+    memcpy(ab.apt.CurrentTaskFile, tf, 7);
+    DWORD rd = 0; double t = -1;
+    if (DeviceIoControl(h, IOCTL_ATA_PASS_THROUGH, &ab, sizeof(ab), &ab, sizeof(ab), &rd, NULL)) {
+        double t190 = -1;
+        for (int a = 0; a < 30; a++) {
+            const BYTE* e = ab.data + 2 + a * 12;
+            if (e[0] == 194 && e[5] > 0 && e[5] < 100) t = e[5];
+            if (e[0] == 190 && e[5] > 0 && e[5] < 100) t190 = e[5];
+        }
+        if (t < 0) t = t190;
+    }
+    CloseHandle(h);
+    last[idx] = now; lastVal[idx] = t;
+    return t;
+}
 static void SampleDisks() {
     char modelSeen[MAX_DISK][64]; int seen = 0;
     for (int i = 0; i < MAX_DISK; i++) {
@@ -380,18 +470,24 @@ static void SampleDisks() {
             if (d->ProductIdOffset && d->ProductIdOffset < rd) strncpy_s(model, (char*)buf + d->ProductIdOffset, _TRUNCATE);
             for (int k = (int)strlen(model) - 1; k >= 0 && model[k] == ' '; k--) model[k] = 0;
         }
+        int bus = ((STORAGE_DEVICE_DESCRIPTOR*)buf)->BusType;
+        double temp = -1; BOOL asleep = FALSE;
         q.PropertyId = StorageDeviceTemperatureProperty; ZeroMemory(buf, sizeof(buf));
         if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf, sizeof(buf), &rd, NULL)) {
             STORAGE_TEMPERATURE_DATA_DESCRIPTOR* t = (STORAGE_TEMPERATURE_DATA_DESCRIPTOR*)buf;
-            if (t->InfoCount && t->TemperatureInfo[0].Temperature > 0) {
-                int dup = 1;
-                for (int k = 0; k < seen; k++) if (!strcmp(modelSeen[k], model)) dup++;
-                if (seen < MAX_DISK) strcpy_s(modelSeen[seen++], model);
-                char id[48]; sprintf_s(id, "disk%d.temp", i);
-                WCHAR lb[72], wm[64]; MultiByteToWideChar(CP_ACP, 0, model[0] ? model : "Disk", -1, wm, 64);
-                if (dup > 1) swprintf_s(lb, L"%s #%d", wm, dup); else wcscpy_s(lb, wm);
-                Put(id, G_DISK, K_TEMP, lb, t->TemperatureInfo[0].Temperature, !g_aidaOk);
-            }
+            if (t->InfoCount && t->TemperatureInfo[0].Temperature > 0) temp = t->TemperatureInfo[0].Temperature;
+        }
+        if (temp < 0 && g_elevated && (bus == BusTypeSata || bus == BusTypeAta))
+            temp = SmartTemp(i, h, &asleep);
+        if (temp >= 0 || asleep) {
+            int dup = 1;
+            for (int k = 0; k < seen; k++) if (!strcmp(modelSeen[k], model)) dup++;
+            if (seen < MAX_DISK) strcpy_s(modelSeen[seen++], model);
+            char id[48]; sprintf_s(id, "disk%d.temp", i);
+            WCHAR lb[72], wm[64]; MultiByteToWideChar(CP_ACP, 0, model[0] ? model : "Disk", -1, wm, 64);
+            if (dup > 1) swprintf_s(lb, L"%s #%d", wm, dup); else wcscpy_s(lb, wm);
+            Sensor* s = Put(id, G_DISK, K_TEMP, lb, temp < 0 ? 0 : temp, g_elevated || !g_aidaOk);
+            if (s && asleep) s->asleep = 2;             // a sleeping drive is not woken up just for its temperature
         }
         CloseHandle(h);
     }
@@ -478,7 +574,7 @@ static void LocalizeAida(const WCHAR* in, WCHAR* out, int n) {
 }
 // Defaults: show what an AIDA64 sensor panel usually shows; hide what Sensus already reads itself.
 static BOOL AidaDefault(const char* tag, const char* id) {
-    if (!strcmp(tag, "temp")) return !strcmp(id, "TMOBO") || !strcmp(id, "TCPU") || !strcmp(id, "TGPU1HOT") || !strcmp(id, "TGPU1MEM") || !strncmp(id, "THDD", 4);
+    if (!strcmp(tag, "temp")) return !strcmp(id, "TMOBO") || !strcmp(id, "TCPU") || !strcmp(id, "TGPU1HOT") || !strcmp(id, "TGPU1MEM") || (!strncmp(id, "THDD", 4) && !g_elevated);   // elevated Sensus reads every drive itself
     if (!strcmp(tag, "fan"))  return strncmp(id, "FGPU", 4) != 0;
     if (!strcmp(tag, "pwr"))  return !strcmp(id, "PCPUPKG");
     return FALSE;
@@ -589,8 +685,8 @@ static void Sample() {
     for (int i = 0; i < g_n; i++) g_s[i].avail = FALSE;
     if (g_pdhQ) PdhCollectQueryData(g_pdhQ);
     SampleAida();                       // first: native duplicates default to off when AIDA64 is there
-    // AIDA64 stops reporting SATA drives while they are in standby ("turn off hard disk after" in the
-    // power plan): keep their rows and show "asleep" instead of letting them vanish.
+    // AIDA64 sometimes stops publishing some drives in its shared memory although it still shows them:
+    // keep their rows and show "no data" instead of letting them vanish.
     static BOOL drivesLoaded;
     if (g_aidaOk && !drivesLoaded) {                   // drives seen in earlier sessions (may be asleep right now)
         drivesLoaded = TRUE;
@@ -604,7 +700,7 @@ static void Sample() {
                 char id[48]; WideCharToMultiByte(CP_UTF8, 0, name, -1, id, 48, NULL, NULL);
                 if (Find(id)) continue;
                 data[95] = 0;
-                Sensor* s = Put(id, G_DISK, K_TEMP, data, 0, TRUE);
+                Sensor* s = Put(id, G_DISK, K_TEMP, data, 0, !g_elevated);
                 if (s) { s->avail = FALSE; s->saved = TRUE; }
             }
             RegCloseKey(k);
@@ -630,7 +726,7 @@ static void Sample() {
 static void Comma(WCHAR* s) { if (g_en) return; for (; *s; s++) if (*s == L'.') *s = L','; }
 static void Format(const Sensor* s, WCHAR* b, int n) {
     double v = s->val;
-    if (s->asleep) { wcscpy_s(b, n, TR(L"сон", L"asleep")); return; }
+    if (s->asleep) { wcscpy_s(b, n, s->asleep == 2 ? TR(L"сон", L"asleep") : TR(L"нет данных", L"no data")); return; }
     switch (s->kind) {
     case K_PCT:    swprintf_s(b, n, L"%.0f%%", v); break;
     case K_MHZ:    swprintf_s(b, n, TR(L"%.0f МГц", L"%.0f MHz"), v); break;
@@ -1055,11 +1151,13 @@ static void ShowMenu(POINT pt) {
     AppendMenuW(m, MF_STRING | (g_acrylic ? MF_CHECKED : 0), ID_ACRYLIC, TR(L"Прозрачный фон", L"Transparent background"));
     AppendAppearanceMenu(m);
     AppendMenuW(m, MF_STRING | (g_topmost ? MF_CHECKED : 0), ID_TOPMOST, TR(L"Поверх всех окон", L"Always on top"));
-    AppendMenuW(m, MF_STRING | (IsAutostart() ? MF_CHECKED : 0), ID_AUTOSTART, TR(L"Запускать вместе с Windows", L"Start with Windows"));
+    AppendMenuW(m, MF_STRING | (IsAutostart() ? MF_CHECKED : 0) | (AutostartChangeable() ? 0 : MF_GRAYED), ID_AUTOSTART, TR(L"Запускать вместе с Windows", L"Start with Windows"));
+    if (!g_elevated && !g_demo)
+        AppendMenuW(m, MF_STRING, ID_ELEVATE, TR(L"Температура SATA-дисков (перезапуск с правами администратора)…", L"SATA drive temperatures (restart as administrator)…"));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_SHOWHIDE, g_visible ? TR(L"Скрыть виджет", L"Hide widget") : TR(L"Показать виджет", L"Show widget"));
     AppendLangMenu(m, REG_KEY);
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, TR(L"Sensus 1.2 · разработчик Sallador", L"Sensus 1.2 · by Sallador"));
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, TR(L"Sensus 1.3 · разработчик Sallador", L"Sensus 1.3 · by Sallador"));
     AppendMenuW(m, MF_STRING, ID_EXIT, TR(L"Выход", L"Exit"));
     SetForegroundWindow(g_hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
@@ -1165,6 +1263,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         int id = LOWORD(w);
         if (id >= ID_LANG_AUTO && id <= ID_LANG_EN) { RestartForLang(REG_KEY, id - ID_LANG_AUTO, g_demo ? L"/demo" : NULL); g_exiting = TRUE; DestroyWindow(h); return 0; }
         if (HandleAppearanceCmd(h, id, REG_KEY)) { ApplyBackdrop(); InvalidateRect(h, NULL, FALSE); if (g_set) InvalidateRect(g_set, NULL, FALSE); return 0; }
+        if (id == ID_ELEVATE) { if (LaunchElevated(TRUE, NULL)) { g_exiting = TRUE; DestroyWindow(h); } return 0; }
         if (id == ID_SETTINGS)       OpenSettings();
         else if (id >= ID_COLS_AUTO && id <= ID_COLS_2) { g_colMode = id - ID_COLS_AUTO; RegSetDw(L"Columns", g_colMode); g_scroll = 0; Relayout(); }
         else if (id >= ID_EVERY_1 && id <= ID_EVERY_5) { static const int secs[3] = { 1, 2, 5 }; g_every = secs[id - ID_EVERY_1]; RegSetDw(L"Every", g_every); }
@@ -1211,6 +1310,7 @@ static BOOL CreateMainWindow() {
     SetWindowPos(h, NULL, x, y, g_w, g_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     TrayAdd();
     if (g_visible) ShowWindow(h, SW_SHOWNOACTIVATE);
+    ChangeWindowMessageFilterEx(h, WM_APP_SHOW, MSGFLT_ALLOW, NULL);   // a normal second start may poke an elevated us
     SetTimer(h, TIMER_ID, 1000, NULL);
     return TRUE;
 }
@@ -1221,7 +1321,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int) {
     LoadAppearance(REG_KEY); g_themeHook = ApplyTextColor; g_onScale = Rescale;
     g_demo = cmd && wcsstr(cmd, L"/demo") != NULL;
     g_mutexLang = CreateMutexW(NULL, TRUE, g_demo ? L"Local\\Sensus_Sallador_Demo" : L"Local\\Sensus_Sallador_SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    DWORD merr = GetLastError();
+    if (merr == ERROR_ALREADY_EXISTS || (!g_mutexLang && merr == ERROR_ACCESS_DENIED)) {
         HWND w = FindWindowW(CLASS_NAME, NULL);
         if (w) PostMessageW(w, WM_APP_SHOW, 0, 0);
         return 0;
@@ -1229,6 +1330,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    g_elevated = IsElevated();
+    if (!g_demo && !g_elevated && !(cmd && wcsstr(cmd, L"/noelevate"))) {
+        // the installer's task starts us elevated without a prompt; never ask UAC at startup
+        if (LaunchElevated(FALSE, cmd && wcsstr(cmd, L"/autostart") ? L"/autostart" : NULL)) return 0;
+    }
 
     GdiplusStartupInput gsi; ULONG_PTR gtoken;
     if (GdiplusStartup(&gtoken, &gsi, NULL) != Ok) return 1;
@@ -1238,7 +1344,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmd, int) {
     g_acrylic = RegGetDw(L"Acrylic", 1) != 0;
     g_colMode = (int)RegGetDw(L"Columns", 1); if (g_colMode < 0 || g_colMode > 2) g_colMode = 1;
     g_every   = (int)RegGetDw(L"Every", 1); if (g_every != 1 && g_every != 2 && g_every != 5) g_every = 1;
-    if (IsAutostart()) SetAutostart(TRUE);
+    if (RunKeyOn() && TaskEnabled(TASK_AUTO) < 0) RunKeySet(TRUE);    // refresh the path in case the exe was moved
 
     g_s = (Sensor*)Alloc(sizeof(Sensor) * MAX_SENS);
     if (!g_s) return 1;

@@ -1,5 +1,7 @@
-﻿// Sensus Setup 1.2 — Windows 11 (Fluent) installer / uninstaller. Developer: Sallador.
-// Per-user install (no admin): %LOCALAPPDATA%\Programs\Sensus
+﻿// Sensus Setup 1.3 — Windows 11 (Fluent) installer / uninstaller. Developer: Sallador.
+// Sensus reads SMART temperatures of SATA drives, which needs administrator rights,
+// so this installer runs elevated: it installs to %ProgramFiles%\Sensus and registers two
+// Task Scheduler tasks (see tasks.h) so the widget starts elevated without a UAC prompt.
 //
 //   Setup.exe                                  interactive install
 //   Setup.exe /S [/D=<dir>] [/nodesktop] [/noautostart] [/nolaunch]   silent install
@@ -21,19 +23,18 @@
 #include "resource.h"
 #include "fluent.h"
 #include "lang.h"
+#include "tasks.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
 
 #define APP_NAME     L"Sensus"
 #define APP_EXE      L"Sensus.exe"
-#define APP_VERSION  L"1.2.2"
+#define APP_VERSION  L"1.3.0"
 #define PUBLISHER    L"Sallador"
 #define APP_CLASS    L"SensusWidget"
 #define REG_APP      L"Software\\Sallador\\Sensus"
-#define REG_RUN      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define REG_UNINST   L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sensus"
 #define APP_EXIT_CMD 113
 #define LNK_APP      L"\\Sensus.lnk"
@@ -55,7 +56,7 @@ static int    g_hover = H_NONE, g_press = H_NONE;
 static BOOL   g_tracking;
 static WCHAR  g_dir[MAX_PATH];
 static BOOL   g_optDesk = TRUE, g_optAuto = TRUE, g_optLaunch = TRUE;
-static int    g_state;                 // 0 = ready, 1 = installed
+static int    g_state;
 static WCHAR  g_status[256];
 static int    g_statusKind = SS_INFO;
 
@@ -64,14 +65,12 @@ static void KnownPath(REFKNOWNFOLDERID id, WCHAR* out, const WCHAR* tail) {
     PWSTR p = NULL; out[0] = 0;
     if (SUCCEEDED(SHGetKnownFolderPath(id, 0, NULL, &p))) { swprintf_s(out, MAX_PATH, L"%s%s", p, tail); CoTaskMemFree(p); }
 }
-static void DelKnown(REFKNOWNFOLDERID id, const WCHAR* tail) {
-    WCHAR p[MAX_PATH]; KnownPath(id, p, tail); if (p[0]) DeleteFileW(p);
-}
+static void DelKnown(REFKNOWNFOLDERID id, const WCHAR* tail) { WCHAR p[MAX_PATH]; KnownPath(id, p, tail); if (p[0]) DeleteFileW(p); }
 static void JoinPath(WCHAR* out, const WCHAR* dir, const WCHAR* file) { swprintf_s(out, MAX_PATH, L"%s\\%s", dir, file); }
 
-static void CloseWidget(const WCHAR* cls) {
+static void CloseApp() {
     for (int guard = 0; guard < 4; guard++) {
-        HWND w = FindWindowW(cls, NULL);
+        HWND w = FindWindowW(APP_CLASS, NULL);
         if (!w) return;
         DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
         HANDLE ph = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
@@ -82,11 +81,6 @@ static void CloseWidget(const WCHAR* cls) {
             CloseHandle(ph);
         } else Sleep(800);
     }
-}
-static void CloseApp() { CloseWidget(APP_CLASS); }
-static void RegDelValue(const WCHAR* key, const WCHAR* name) {
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, name); RegCloseKey(k); }
 }
 static void RegSetStr(HKEY k, const WCHAR* name, const WCHAR* v) {
     RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)v, (DWORD)((wcslen(v) + 1) * sizeof(WCHAR)));
@@ -118,9 +112,27 @@ static BOOL ExtractPayload(const WCHAR* path) {
     return ok;
 }
 
+// Sensus up to 1.2 was a per-user install (%LOCALAPPDATA%\Programs\Sensus, HKCU uninstall entry, Run key).
+static void RemoveOldPerUserInstall() {
+    WCHAR old[MAX_PATH], p[MAX_PATH];
+    KnownPath(FOLDERID_UserProgramFiles, old, L"\\Sensus");
+    if (old[0] && _wcsicmp(old, g_dir) != 0) {
+        JoinPath(p, old, APP_EXE);           for (int i = 0; i < 10 && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(p); i++) Sleep(300);
+        JoinPath(p, old, L"uninstall.exe");  DeleteFileW(p);
+        RemoveDirectoryW(old);
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, REG_UNINST);
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, APP_NAME); RegCloseKey(k);
+    }
+    DelKnown(FOLDERID_Programs, LNK_APP);
+}
+
 // ───────────────────────────── install / uninstall ───────────────────
 static BOOL DoInstall(WCHAR* err, int errN) {
     CloseApp();
+    RemoveOldPerUserInstall();
     int rc = SHCreateDirectoryExW(NULL, g_dir, NULL);
     if (rc != ERROR_SUCCESS && rc != ERROR_ALREADY_EXISTS && rc != ERROR_FILE_EXISTS) {
         swprintf_s(err, errN, TR(L"Не удалось создать папку (код %d). Выберите другую папку.", L"Could not create the folder (code %d). Choose another folder."), rc); return FALSE;
@@ -131,22 +143,22 @@ static BOOL DoInstall(WCHAR* err, int errN) {
     if (!ExtractPayload(exe)) { swprintf_s(err, errN, TR(L"Нет доступа к папке. Выберите другую папку.", L"No access to the folder. Choose another folder.")); return FALSE; }
     GetModuleFileNameW(NULL, self, MAX_PATH);
     if (_wcsicmp(self, unin) != 0) CopyFileW(self, unin, FALSE);
+
+    if (!TaskRegister(TASK_RUN, exe, L"", FALSE, TRUE) || !TaskRegister(TASK_AUTO, exe, L"/autostart", TRUE, g_optAuto)) {
+        swprintf_s(err, errN, TR(L"Не удалось создать задание в Планировщике заданий.", L"Could not create the Task Scheduler task.")); return FALSE;
+    }
+
     WCHAR lnk[MAX_PATH];
-    KnownPath(FOLDERID_Programs, lnk, LNK_APP);
+    KnownPath(FOLDERID_CommonPrograms, lnk, LNK_APP);
     if (lnk[0]) MakeShortcut(lnk, exe, NULL, g_dir, TR(L"Sensus — датчики системы (Sallador)", L"Sensus — system sensors (Sallador)"));
     KnownPath(FOLDERID_Desktop, lnk, LNK_APP);
     if (lnk[0]) { if (g_optDesk) MakeShortcut(lnk, exe, NULL, g_dir, TR(L"Sensus — датчики системы (Sallador)", L"Sensus — system sensors (Sallador)")); else DeleteFileW(lnk); }
 
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_RUN, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
-        if (g_optAuto) { WCHAR cmd[MAX_PATH + 32]; swprintf_s(cmd, L"\"%s\"", exe); RegSetStr(k, APP_NAME, cmd); }
-        else RegDeleteValueW(k, APP_NAME);
-        RegCloseKey(k);
-    }
     if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
         RegSetStr(k, L"InstallDir", g_dir); RegCloseKey(k);
     }
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_UNINST, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_UNINST, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
         WCHAR s[MAX_PATH + 32];
         RegSetStr(k, L"DisplayName", L"Sensus");
         RegSetStr(k, L"DisplayVersion", APP_VERSION);
@@ -156,27 +168,26 @@ static BOOL DoInstall(WCHAR* err, int errN) {
         swprintf_s(s, L"\"%s\" /uninstall", unin);    RegSetStr(k, L"UninstallString", s);
         swprintf_s(s, L"\"%s\" /uninstall /S", unin); RegSetStr(k, L"QuietUninstallString", s);
         RegSetStr(k, L"Comments", L"Desktop widget: hardware sensors. Developer: Sallador");
-        RegSetDword(k, L"NoModify", 1); RegSetDword(k, L"NoRepair", 1); RegSetDword(k, L"EstimatedSize", 400);
+        RegSetDword(k, L"NoModify", 1); RegSetDword(k, L"NoRepair", 1); RegSetDword(k, L"EstimatedSize", 500);
         RegCloseKey(k);
     }
-    if (g_optLaunch) ShellExecuteW(NULL, L"open", exe, NULL, g_dir, SW_SHOWNORMAL);
+    if (g_optLaunch && !TaskRunFor(TASK_RUN, exe)) ShellExecuteW(NULL, L"open", exe, NULL, g_dir, SW_SHOWNORMAL);
     return TRUE;
 }
 
 static void DoUninstall(BOOL silent) {
-    if (!silent && MessageBoxW(NULL, TR(L"Удалить Sensus с этого компьютера?", L"Remove Sensus from this computer?"), L"Sensus",
-                               MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    if (!silent && MessageBoxW(NULL, TR(L"Удалить Sensus с этого компьютера?", L"Remove Sensus from this computer?"), L"Sensus", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     WCHAR self[MAX_PATH], dir[MAX_PATH], path[MAX_PATH];
     GetModuleFileNameW(NULL, self, MAX_PATH);
     wcscpy_s(dir, self); WCHAR* slash = wcsrchr(dir, L'\\'); if (slash) *slash = 0;
 
     CloseApp();
-    RegDelValue(REG_RUN, APP_NAME);
-    DelKnown(FOLDERID_Programs, LNK_APP);
+    TaskDelete(TASK_RUN); TaskDelete(TASK_AUTO); TaskFolderDeleteIfEmpty();
+    DelKnown(FOLDERID_CommonPrograms, LNK_APP);
     DelKnown(FOLDERID_Desktop, LNK_APP);
     RegDeleteTreeW(HKEY_CURRENT_USER, REG_APP);
-    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Sallador");   // only succeeds if empty
-    RegDeleteTreeW(HKEY_CURRENT_USER, REG_UNINST);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Sallador");     // only succeeds if empty
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, REG_UNINST);
     JoinPath(path, dir, APP_EXE);
     for (int i = 0; i < 10 && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(path); i++) Sleep(300);
 
@@ -214,8 +225,6 @@ static BOOL Pr(int id) { return g_press == id && g_hover == id; }
 
 static void PaintTo(Graphics& g) {
     const int W = BASE_W, H = BASE_H;
-
-    // ── title bar
     DrawAppMark(g, D(12), D(8), D(16));
     FText(g, TR(L"Установка Sensus", L"Sensus Setup"), g_fCaption, T.text, RectF(D(40), 0, D(300), D(TITLE_H)));
     RectF rm = RF(g_rc[H_MIN]), rx = RF(g_rc[H_CLOSEX]);
@@ -225,10 +234,9 @@ static void PaintTo(Graphics& g) {
     if (closeHot) FFillRect(g, rx.X, rx.Y, rx.Width, rx.Height, Pr(H_CLOSEX) ? Color(0xE6, 0xC4, 0x2B, 0x1C) : Color(255, 0xC4, 0x2B, 0x1C));
     FGlyph(g, GL_CLOSE, D(10), closeHot ? Color(255, 255, 255, 255) : T.text, rx);
 
-    // ── hero
     DrawAppMark(g, D(24), D(52), D(56));
     FText(g, L"Sensus", g_fSubtitle, T.text, RectF(D(96), D(50), D(380), D(30)));
-    FText(g, TR(L"Датчики системы на рабочем столе", L"System sensors on your desktop"), g_fBody, T.text2, RectF(D(96), D(80), D(380), D(22)));
+    FText(g, TR(L"Датчики системы на рабочем столе", L"System sensors on your desktop"), g_fBody, T.text2, RectF(D(96), D(80), D(400), D(22)));
     FText(g, TR(L"Версия " APP_VERSION L"  ·  Разработчик: Sallador", L"Version " APP_VERSION L"  ·  Developer: Sallador"), g_fCaption, T.text3, RectF(D(96), D(102), D(380), D(20)));
 
     if (g_state == 0) {
@@ -238,7 +246,6 @@ static void PaintTo(Graphics& g) {
         StrokeRR(g, tb, D(4), T.ctrlStroke);
         FText(g, g_dir, g_fBody, T.text, RectF(tb.X + D(12), tb.Y, tb.Width - D(24), tb.Height), AL_LEFT, StringTrimmingEllipsisPath);
         FButton(g, RF(g_rc[H_BROWSE]), TR(L"Обзор…", L"Browse…"), FALSE, Hv(H_BROWSE), Pr(H_BROWSE), GL_FOLDER);
-
         const WCHAR* labels[3] = { TR(L"Ярлык на рабочем столе", L"Desktop shortcut"), TR(L"Запускать вместе с Windows", L"Start with Windows"), TR(L"Запустить после установки", L"Launch after install") };
         BOOL vals[3] = { g_optDesk, g_optAuto, g_optLaunch };
         for (int i = 0; i < 3; i++) {
@@ -256,11 +263,10 @@ static void PaintTo(Graphics& g) {
         FGlyph(g, GL_CHECK, D(10), T.onAccent, RectF(ib.X + D(16), ib.Y + D(14), D(16), D(16)));
         FText(g, TR(L"Установка завершена", L"Installation complete"), g_fStrong, T.text, RectF(ib.X + D(44), ib.Y + D(10), ib.Width - D(56), D(24)));
         FText(g, g_dir, g_fBody, T.text2, RectF(ib.X + D(44), ib.Y + D(32), ib.Width - D(56), D(24)), AL_LEFT, StringTrimmingEllipsisPath);
-
-        static const WCHAR glyphs[3] = { GL_PLAY, GL_INFO, GL_SETTINGS };
+        static const WCHAR glyphs[3] = { GL_PLAY, GL_SHIELD, GL_SETTINGS };
         static const WCHAR* hints[3] = {
-            TR(L"Виджет появится в правом верхнем углу экрана", L"The widget appears in the top-right corner"),
             TR(L"Параметры — двойной щелчок по виджету", L"Double-click the widget to choose sensors"),
+            TR(L"Запускается с правами администратора без запроса UAC", L"Runs as administrator without a UAC prompt"),
             TR(L"Удалить можно в Параметрах → Приложения", L"Uninstall from Settings → Apps") };
         for (int i = 0; i < 3; i++) {
             REAL y = D(224 + 32 * i);
@@ -269,7 +275,6 @@ static void PaintTo(Graphics& g) {
         }
     }
 
-    // ── footer
     REAL fy = D(H - FOOTER_H);
     FFillRect(g, 0, fy, (REAL)g_w, (REAL)g_h - fy, T.footer);
     FFillRect(g, 0, fy, (REAL)g_w, 1.0f, T.divider);
@@ -341,7 +346,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_NCCALCSIZE: if (w) return 0; break;
     case WM_NCHITTEST: {
         POINT p = { GET_X_LPARAM(l), GET_Y_LPARAM(l) }; ScreenToClient(h, &p);
-        return HitTest(p) != H_NONE ? HTCLIENT : HTCAPTION;   // drag by any empty area
+        return HitTest(p) != H_NONE ? HTCLIENT : HTCAPTION;
     }
     case WM_PAINT: { PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps); Paint(hdc); EndPaint(h, &ps); return 0; }
     case WM_ERASEBKGND: return 1;
@@ -380,9 +385,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         else if (w == VK_ESCAPE) DestroyWindow(h);
         return 0;
     case WM_SETTINGCHANGE:
-        if (l && lstrcmpiW((LPCWSTR)l, L"ImmersiveColorSet") == 0) {
-            LoadTheme(); ApplyFrame(h, BACKDROP_MICA); InvalidateRect(h, NULL, FALSE);
-        }
+        if (l && lstrcmpiW((LPCWSTR)l, L"ImmersiveColorSet") == 0) { LoadTheme(); ApplyFrame(h, BACKDROP_MICA); InvalidateRect(h, NULL, FALSE); }
         break;
     case WM_DPICHANGED: {
         g_dpi = HIWORD(w);
@@ -404,8 +407,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     BOOL silent = FALSE, uninstall = FALSE;
-    KnownPath(FOLDERID_UserProgramFiles, g_dir, L"\\Sensus");
-    if (!g_dir[0]) { WCHAR la[MAX_PATH]; GetEnvironmentVariableW(L"LOCALAPPDATA", la, MAX_PATH); swprintf_s(g_dir, L"%s\\Programs\\Sensus", la); }
+    KnownPath(FOLDERID_ProgramFiles, g_dir, L"\\Sensus");
+    if (!g_dir[0]) wcscpy_s(g_dir, L"C:\\Program Files\\Sensus");
 
     int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; argv && i < argc; i++) {
@@ -439,10 +442,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.hIcon = big; wc.hIconSm = sm; wc.lpszClassName = L"SensusSetup";
     RegisterClassExW(&wc);
 
-    wcscpy_s(g_status, TR(L"Права администратора не требуются — установка в профиль пользователя.", L"No administrator rights needed — installs for the current user."));
+    wcscpy_s(g_status, TR(L"Права администратора нужны для температуры SATA-дисков (SMART).", L"Administrator rights are needed for SATA drive temperatures (SMART)."));
     HWND h = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, TR(L"Установка Sensus", L"Sensus Setup"),
-                             WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX,
-                             0, 0, BASE_W, BASE_H, NULL, NULL, hInst, NULL);
+                             WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX, 0, 0, BASE_W, BASE_H, NULL, NULL, hInst, NULL);
     if (!h) return 1;
     g_hwnd = h;
     g_dpi = GetDpiForWindow(h); if (!g_dpi) g_dpi = 96;
