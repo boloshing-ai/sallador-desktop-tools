@@ -84,6 +84,7 @@ enum { K_PCT, K_MHZ, K_MB, K_GB, K_TEMP, K_RPM, K_W, K_V, K_A, K_SPEED, K_COUNTV
 struct Sensor {
     char id[48]; WCHAR label[72]; int group, kind;
     double val; WCHAR text[32];
+    ULONGLONG lastSeen;                          // GetTickCount64() of the last real reading
     BOOL avail, shown, loaded, defOn, asleep, saved;   // asleep: an AIDA64 drive that is no longer published
     int order;
 };
@@ -233,7 +234,7 @@ static Sensor* Put(const char* id, int group, int kind, const WCHAR* label, doub
         LoadShown(s);
     }
     wcsncpy_s(s->label, label, _TRUNCATE);
-    s->val = val; s->avail = TRUE; s->asleep = FALSE;
+    s->val = val; s->avail = TRUE; s->asleep = FALSE; s->lastSeen = GetTickCount64();
     return s;
 }
 
@@ -687,6 +688,13 @@ static void Sample() {
     SampleAida();                       // first: native duplicates default to off when AIDA64 is there
     // AIDA64 sometimes stops publishing some drives in its shared memory although it still shows them:
     // keep their rows and show "no data" instead of letting them vanish.
+    // AIDA64 omits some values (e.g. CPU power) from its shared memory for a moment now and then:
+    // hold the last value for a few seconds instead of letting the row blink out.
+    if (g_aidaOk) {
+        ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < g_n; i++)
+            if (!g_s[i].avail && !strncmp(g_s[i].id, "aida.", 5) && g_s[i].lastSeen && now - g_s[i].lastSeen < 15000) g_s[i].avail = TRUE;
+    }
     static BOOL drivesLoaded;
     if (g_aidaOk && !drivesLoaded) {                   // drives seen in earlier sessions (may be asleep right now)
         drivesLoaded = TRUE;
