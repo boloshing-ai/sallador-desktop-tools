@@ -29,7 +29,7 @@ Get the installers from **[Releases](../../releases)**:
 - `Noctis_Setup_1.2.1.exe`
 - `Mensura_Setup_1.3.1.exe`
 - `Velox_Setup_1.3.1.exe`
-- `Sensus_Setup_1.3.1.exe`
+- `Sensus_Setup_1.3.2.exe`
 
 The installers are not code-signed, so Windows SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway**.
 
@@ -74,7 +74,7 @@ Tested on Windows 11.
 - `Noctis_Setup_1.2.1.exe`
 - `Mensura_Setup_1.3.1.exe`
 - `Velox_Setup_1.3.1.exe`
-- `Sensus_Setup_1.3.1.exe`
+- `Sensus_Setup_1.3.2.exe`
 
 Установщики не подписаны цифровой подписью, поэтому SmartScreen может показать *«Система Windows защитила ваш компьютер»*. Нажмите **Подробнее → Выполнить в любом случае**.
 

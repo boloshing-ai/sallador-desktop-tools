@@ -1,4 +1,4 @@
-﻿// Sensus Setup 1.3 — Windows 11 (Fluent) installer / uninstaller. Developer: Sallador.
+// Sensus Setup 1.3 — Windows 11 (Fluent) installer / uninstaller. Developer: Sallador.
 // Sensus reads SMART temperatures of SATA drives, which needs administrator rights,
 // so this installer runs elevated: it installs to %ProgramFiles%\Sensus and registers two
 // Task Scheduler tasks (see tasks.h) so the widget starts elevated without a UAC prompt.
@@ -31,7 +31,7 @@
 
 #define APP_NAME     L"Sensus"
 #define APP_EXE      L"Sensus.exe"
-#define APP_VERSION  L"1.3.1"
+#define APP_VERSION  L"1.3.2"
 #define PUBLISHER    L"Sallador"
 #define APP_CLASS    L"SensusWidget"
 #define REG_APP      L"Software\\Sallador\\Sensus"

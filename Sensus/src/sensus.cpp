@@ -311,6 +311,7 @@ static void InitGpu() {
     if (!ai) return;
     ea.pAdapters = ai;
     if (D3DKMTEnumAdapters2(&ea) == 0) {
+        g_gpuN = 0; g_nvCount = 0;                           // may be called again when adapter LUIDs change
         IDXGIFactory1* f = NULL; CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f);
         for (UINT i = 0; i < ea.NumAdapters && g_gpuN < MAX_GPU; i++) {
             Gpu* gp = &g_gpu[g_gpuN];
@@ -378,12 +379,17 @@ static void SampleGpu() {
         for (int j = 0; j < en; j++) if (e[j].v > g_gpu[e[j].g].load) g_gpu[e[j].g].load = e[j].v;
     }
     it = PdhArray(g_cVram, &n);
+    BOOL anyMatch = FALSE;
     if (it)
         for (DWORD k = 0; k < n; k++)
             for (int g = 0; g < g_gpuN; g++) {
                 LuidTag(g_gpu[g].luid, tag, 48);
-                if (!_wcsnicmp(it[k].szName, tag, wcslen(tag))) g_gpu[g].vramUsed += it[k].FmtValue.doubleValue;
+                if (!_wcsnicmp(it[k].szName, tag, wcslen(tag))) { g_gpu[g].vramUsed += it[k].FmtValue.doubleValue; anyMatch = TRUE; }
             }
+    // The driver can hand out new adapter LUIDs (driver reset, remote-desktop / VR display drivers):
+    // when no counter matches any known adapter any more, enumerate the adapters again.
+    static int miss = 0;
+    if (it && !anyMatch) { if (++miss >= 3) { miss = 0; InitGpu(); return; } } else miss = 0;
 
     for (int i = 0; i < g_gpuN; i++) {
         Gpu* gp = &g_gpu[i];
