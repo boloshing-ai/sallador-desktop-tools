@@ -81,7 +81,7 @@ enum { K_PCT, K_MHZ, K_MB, K_GB, K_TEMP, K_RPM, K_W, K_V, K_A, K_SPEED, K_COUNTV
 struct Sensor {
     char id[48]; WCHAR label[72]; int group, kind;
     double val; WCHAR text[32];
-    BOOL avail, shown, loaded, defOn;
+    BOOL avail, shown, loaded, defOn, asleep, saved;   // asleep: an AIDA64 drive that stopped reporting (drive in standby)
     int order;
 };
 
@@ -178,7 +178,7 @@ static Sensor* Put(const char* id, int group, int kind, const WCHAR* label, doub
         LoadShown(s);
     }
     wcsncpy_s(s->label, label, _TRUNCATE);
-    s->val = val; s->avail = TRUE;
+    s->val = val; s->avail = TRUE; s->asleep = FALSE;
     return s;
 }
 
@@ -525,6 +525,15 @@ static void SampleAida() {
                 char sid[48]; sprintf_s(sid, "aida.%s", idv);
                 WCHAR raw[72], wl[72]; MultiByteToWideChar(CP_ACP, 0, lab, -1, raw, 72); raw[71] = 0; LocalizeAida(raw, wl, 72);
                 Sensor* s = Put(sid, group, kind, wl, atof(val), on);
+                if (s && !s->saved && group == G_DISK) {          // remember drives, to show them asleep later
+                    WCHAR wid[48]; MultiByteToWideChar(CP_UTF8, 0, sid, -1, wid, 48);
+                    HKEY k;
+                    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_KEY L"\\AidaDrives", 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+                        RegSetValueExW(k, wid, 0, REG_SZ, (const BYTE*)wl, (DWORD)((wcslen(wl) + 1) * sizeof(WCHAR)));
+                        RegCloseKey(k);
+                    }
+                    s->saved = TRUE;
+                }
                 if (s && kind == K_TEXT) MultiByteToWideChar(CP_ACP, 0, val, -1, s->text, 32), s->text[31] = 0;
                 g_aidaOk = TRUE;
             }
@@ -580,6 +589,30 @@ static void Sample() {
     for (int i = 0; i < g_n; i++) g_s[i].avail = FALSE;
     if (g_pdhQ) PdhCollectQueryData(g_pdhQ);
     SampleAida();                       // first: native duplicates default to off when AIDA64 is there
+    // AIDA64 stops reporting SATA drives while they are in standby ("turn off hard disk after" in the
+    // power plan): keep their rows and show "asleep" instead of letting them vanish.
+    static BOOL drivesLoaded;
+    if (g_aidaOk && !drivesLoaded) {                   // drives seen in earlier sessions (may be asleep right now)
+        drivesLoaded = TRUE;
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY L"\\AidaDrives", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+            WCHAR name[64], data[96];
+            for (DWORD idx = 0;; idx++) {
+                DWORD nl = 64, dl = sizeof(data), type = 0;
+                if (RegEnumValueW(k, idx, name, &nl, NULL, &type, (BYTE*)data, &dl) != ERROR_SUCCESS) break;
+                if (type != REG_SZ) continue;
+                char id[48]; WideCharToMultiByte(CP_UTF8, 0, name, -1, id, 48, NULL, NULL);
+                if (Find(id)) continue;
+                data[95] = 0;
+                Sensor* s = Put(id, G_DISK, K_TEMP, data, 0, TRUE);
+                if (s) { s->avail = FALSE; s->saved = TRUE; }
+            }
+            RegCloseKey(k);
+        }
+    }
+    if (g_aidaOk)
+        for (int i = 0; i < g_n; i++)
+            if (!g_s[i].avail && !strncmp(g_s[i].id, "aida.THDD", 9)) { g_s[i].avail = TRUE; g_s[i].asleep = TRUE; }
     SampleCpuMem();
     SampleGpu();
     SampleNet();
@@ -597,6 +630,7 @@ static void Sample() {
 static void Comma(WCHAR* s) { if (g_en) return; for (; *s; s++) if (*s == L'.') *s = L','; }
 static void Format(const Sensor* s, WCHAR* b, int n) {
     double v = s->val;
+    if (s->asleep) { wcscpy_s(b, n, TR(L"сон", L"asleep")); return; }
     switch (s->kind) {
     case K_PCT:    swprintf_s(b, n, L"%.0f%%", v); break;
     case K_MHZ:    swprintf_s(b, n, TR(L"%.0f МГц", L"%.0f MHz"), v); break;
@@ -624,6 +658,7 @@ static void Format(const Sensor* s, WCHAR* b, int n) {
     Comma(b);
 }
 static Color ValueColor(const Sensor* s) {
+    if (s->asleep) return T.text3;
     if (s->kind == K_TEMP) return s->val >= 85 ? T.critical : s->val >= 70 ? T.caution : T.text;
     if (s->kind == K_PCT && s->group != G_FAN) return s->val >= 95 ? T.critical : T.text;
     return T.text;
